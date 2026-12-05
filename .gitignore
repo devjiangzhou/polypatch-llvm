@@ -1,0 +1,8 @@
+dist/
+work/
+.build/
+__pycache__/
+*.pyc
+*.tar.xz
+*.sha256
+.DS_Store
