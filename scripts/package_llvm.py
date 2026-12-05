@@ -355,6 +355,7 @@ def _smoke_test_stage(stage: Path, spec: dict, scratch_parent: Path) -> None:
         tool_path = stage / 'bin' / tool_name
         subprocess.run([str(tool_path), '--version'], check=True, stdout=subprocess.DEVNULL)
 
+    c_compiler = subprocess.check_output(['xcrun', '--find', 'clang'], text=True).strip()
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
     clang_xx = subprocess.check_output(['xcrun', '--find', 'clang++'], text=True).strip()
     with tempfile.TemporaryDirectory(prefix='polypatch-llvm-smoke-', dir=scratch_parent) as tmp:
@@ -370,7 +371,7 @@ def _smoke_test_stage(stage: Path, spec: dict, scratch_parent: Path) -> None:
         )
         (src_dir / 'CMakeLists.txt').write_text(
             'cmake_minimum_required(VERSION 3.21)\n'
-            'project(LLVMStageSmoke LANGUAGES CXX)\n'
+            'project(LLVMStageSmoke LANGUAGES C CXX)\n'
             'set(CMAKE_CXX_STANDARD 17)\n'
             f'find_package(LLVM {spec["packageVersion"]} EXACT CONFIG REQUIRED PATHS "{stage / "lib/cmake/llvm"}" NO_DEFAULT_PATH)\n'
             f'find_package(Clang {spec["packageVersion"]} EXACT CONFIG REQUIRED PATHS "{stage / "lib/cmake/clang"}" NO_DEFAULT_PATH)\n'
@@ -385,6 +386,7 @@ def _smoke_test_stage(stage: Path, spec: dict, scratch_parent: Path) -> None:
                 'cmake',
                 '-S', str(src_dir),
                 '-B', str(bld_dir),
+                f'-DCMAKE_C_COMPILER={c_compiler}',
                 f'-DCMAKE_CXX_COMPILER={clang_xx}',
                 f'-DCMAKE_OSX_SYSROOT={sdk}',
             ],
@@ -445,6 +447,7 @@ def package_llvm(
             subprocess.run(
                 ['cmake', '--install', str(build_dir), '--prefix', str(stage), '--component', component],
                 check=True,
+                stdout=subprocess.DEVNULL,
             )
 
         stage_lib = stage / 'lib'
