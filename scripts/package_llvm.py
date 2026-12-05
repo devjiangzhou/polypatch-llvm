@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a pinned LLVM/Clang build tree into a relocatable install archive."""
+"""Package a pinned LLVM/Clang build tree or relocatable prefix into an optimized archive."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 
 
@@ -80,6 +81,45 @@ def _verify_build_tree(build_dir: Path, spec: dict) -> dict[str, str]:
     return cache
 
 
+def _verify_existing_prefix(prefix: Path, spec: dict) -> dict:
+    manifest_path = prefix / 'polypatch-llvm-manifest.json'
+    if not manifest_path.is_file():
+        raise ValueError(f'Manifest not found: {manifest_path}')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if (manifest.get('schemaVersion') != 1
+            or manifest.get('layout') != 'relocatable-install-prefix'
+            or manifest.get('packageVersion') != spec['packageVersion']
+            or manifest.get('sourceRevision') != spec['sourceRevision']
+            or manifest.get('target') != spec['target']
+            or manifest.get('cmakeFlags') != spec['requiredCMakeFlags']):
+        raise ValueError(f'Prefix manifest mismatches spec: {manifest_path}')
+
+    for rel in (
+        'include/llvm',
+        'include/clang',
+        'lib/cmake/llvm/LLVMConfig.cmake',
+        'lib/cmake/llvm/LLVMExports.cmake',
+        'lib/cmake/clang/ClangConfig.cmake',
+        'lib/cmake/clang/ClangTargets.cmake',
+    ):
+        if not (prefix / rel).exists():
+            raise ValueError(f'Prefix missing required entry: {prefix / rel}')
+
+    lib_dir = (prefix / 'lib').resolve()
+    for name in spec['libraries']:
+        candidate = prefix / 'lib' / name
+        if not candidate.is_file() or candidate.resolve().parent != lib_dir:
+            raise ValueError(f'Missing or misplaced static archive: {candidate}')
+
+    bin_dir = (prefix / 'bin').resolve()
+    for name in spec['runtimeTools']:
+        candidate = prefix / 'bin' / name
+        if not candidate.is_file() or candidate.resolve().parent != bin_dir:
+            raise ValueError(f'Missing or misplaced runtime tool: {candidate}')
+
+    return manifest
+
+
 def _copy_tool_and_internal_symlinks(build_bin: Path, stage_bin: Path, tool_name: str) -> None:
     src_bin = build_bin.resolve()
     current = build_bin / tool_name
@@ -141,6 +181,16 @@ def _is_macho_binary(path: Path) -> bool:
 
 def _is_allowed_dylib_dep(dep: str) -> bool:
     return dep.startswith(('/usr/lib/', '/System/Library/', '@loader_path/', '@rpath/'))
+
+
+def _audit_stage_dylibs(stage: Path) -> None:
+    candidates = [*sorted((stage / 'bin').iterdir()), *sorted((stage / 'lib').glob('*.dylib'))]
+    for candidate in candidates:
+        if candidate.is_symlink() or not _is_macho_binary(candidate):
+            continue
+        for dep in _otool_dependencies(candidate):
+            if not _is_allowed_dylib_dep(dep):
+                raise ValueError(f'Non-relocatable dylib dependency remains in {candidate}: {dep}')
 
 
 def _bundle_and_relink_zstd(stage: Path, cache: dict[str, str]) -> list[str]:
@@ -208,14 +258,7 @@ def _bundle_and_relink_zstd(stage: Path, cache: dict[str, str]) -> list[str]:
         subprocess.run(cmd, check=True)
         subprocess.run(['codesign', '--force', '--sign', '-', str(binary)], check=True)
 
-    # Audit every Mach-O binary and dylib in stage.
-    for candidate in [*sorted(stage_bin.iterdir()), bundled_dylib]:
-        if not _is_macho_binary(candidate):
-            continue
-        for dep in _otool_dependencies(candidate):
-            if not _is_allowed_dylib_dep(dep):
-                raise ValueError(f'Non-relocatable dylib dependency remains in {candidate}: {dep}')
-
+    _audit_stage_dylibs(stage)
     _patch_find_zstd_cmake(stage / 'lib/cmake/llvm/Findzstd.cmake')
     return bundled
 
@@ -236,6 +279,24 @@ def _patch_find_zstd_cmake(path: Path) -> None:
         'unset(_polypatch_llvm_prefix)\n\n'
     )
     path.write_text(prelude + original, encoding='utf-8')
+
+
+def _strip_binaries_and_archives(stage: Path) -> None:
+    # Preserve exported global symbols on binaries (strip -x) so Clang AST plugins continue resolving.
+    for entry in sorted((stage / 'bin').iterdir()):
+        if not _is_macho_binary(entry):
+            continue
+        entry.chmod(entry.stat().st_mode | 0o200)
+        subprocess.run(['strip', '-x', str(entry)], check=True)
+        subprocess.run(['codesign', '--force', '--sign', '-', str(entry)], check=True, stderr=subprocess.DEVNULL)
+
+    for archive in sorted((stage / 'lib').glob('libLLVM*.a')):
+        if archive.is_symlink() or not archive.is_file():
+            continue
+        archive.chmod(archive.stat().st_mode | 0o200)
+        subprocess.run(['strip', '-S', '-x', str(archive)], check=True)
+
+    _audit_stage_dylibs(stage)
 
 
 def _prune_export_check_files(export_release_path: Path, stage: Path) -> None:
@@ -400,6 +461,86 @@ def _smoke_test_stage(stage: Path, spec: dict, scratch_parent: Path) -> None:
                 raise ValueError(f'Smoke binary linked non-relocatable dylib: {dep}')
 
 
+def _ordered_archive_members(work_root: Path, asset_name: str) -> list[str]:
+    stage = work_root / asset_name
+    all_entries = [stage, *sorted(stage.rglob('*'))]
+    all_rel = [entry.relative_to(work_root).as_posix() for entry in all_entries]
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(rel: str) -> None:
+        if rel not in seen:
+            seen.add(rel)
+            ordered.append(rel)
+
+    add(asset_name)
+    bin_dir = stage / 'bin'
+    if bin_dir.is_dir():
+        add(f'{asset_name}/bin')
+        real_bins = [p for p in bin_dir.iterdir() if not p.is_symlink() and p.is_file()]
+        real_bins.sort(key=lambda p: (-p.stat().st_size, p.name))
+        for p in real_bins:
+            add(p.relative_to(work_root).as_posix())
+        for p in sorted(bin_dir.iterdir()):
+            add(p.relative_to(work_root).as_posix())
+
+    lib_dir = stage / 'lib'
+    if lib_dir.is_dir():
+        add(f'{asset_name}/lib')
+        for p in sorted(lib_dir.glob('libLLVM*.a')):
+            add(p.relative_to(work_root).as_posix())
+        zstd_entries = sorted(lib_dir.glob('libzstd*'), key=lambda p: (p.is_symlink(), p.name))
+        for p in zstd_entries:
+            add(p.relative_to(work_root).as_posix())
+
+    for rel in all_rel:
+        add(rel)
+
+    if len(ordered) != len(all_rel) or set(ordered) != set(all_rel):
+        raise AssertionError('Ordered archive member list diverges from stage tree')
+    return ordered
+
+
+def _create_optimized_archive(work_root: Path, asset_name: str, archive_path: Path) -> None:
+    members = _ordered_archive_members(work_root, asset_name)
+    temp_archive = archive_path.with_name(f'.{archive_path.name}.tmp')
+    env = {**os.environ, 'COPYFILE_DISABLE': '1'}
+
+    def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = 0
+        info.gid = 0
+        info.uname = 'root'
+        info.gname = 'wheel'
+        return info
+
+    with temp_archive.open('wb') as out_stream:
+        xz_proc = subprocess.Popen(
+            ['xz', '--arm64', '--lzma2=preset=9e,dict=128MiB'],
+            stdin=subprocess.PIPE,
+            stdout=out_stream,
+            env=env,
+        )
+        assert xz_proc.stdin is not None
+        try:
+            with tarfile.open(fileobj=xz_proc.stdin, mode='w|') as tf:
+                for rel in members:
+                    tf.add(work_root / rel, arcname=rel, recursive=False, filter=normalize)
+        finally:
+            xz_proc.stdin.close()
+        xz_rc = xz_proc.wait()
+
+    if xz_rc != 0:
+        temp_archive.unlink(missing_ok=True)
+        raise RuntimeError(f'xz compression failed with exit code {xz_rc}')
+
+    os.replace(temp_archive, archive_path)
+    with tarfile.open(archive_path, mode='r:xz') as tf:
+        archived_names = [m.name for m in tf.getmembers()]
+    if archived_names != members:
+        raise RuntimeError('Created archive verification failed: member mismatch')
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open('rb') as stream:
@@ -411,100 +552,98 @@ def _sha256_file(path: Path) -> str:
 def package_llvm(
     *,
     spec_path: Path,
-    build_dir: Path,
+    build_dir: Path | None,
     source_dir: Path | None,
+    from_prefix: Path | None,
     output_dir: Path,
     asset_name: str,
     allow_missing_source: bool,
     keep_work: bool,
 ) -> dict[str, str]:
-    spec = json.loads(spec_path.read_text(encoding='utf-8'))
-    build_dir = build_dir.resolve()
-    if source_dir is not None:
-        source_dir = source_dir.resolve()
-    if not allow_missing_source:
-        if source_dir is None:
-            raise ValueError('--source-dir is required unless --allow-missing-source is specified')
-        _verify_source_checkout(source_dir, spec['sourceRevision'])
+    if (build_dir is None) == (from_prefix is None):
+        raise ValueError('Specify exactly one of --build-dir or --from-prefix')
 
-    cache = _verify_build_tree(build_dir, spec)
+    spec = json.loads(spec_path.read_text(encoding='utf-8'))
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    if build_dir is not None:
+        build_dir = build_dir.resolve()
+        if source_dir is not None:
+            source_dir = source_dir.resolve()
+        if not allow_missing_source:
+            if source_dir is None:
+                raise ValueError('--source-dir is required unless --allow-missing-source is specified')
+            _verify_source_checkout(source_dir, spec['sourceRevision'])
+        cache = _verify_build_tree(build_dir, spec)
+    else:
+        assert from_prefix is not None
+        from_prefix = from_prefix.resolve()
+        _verify_existing_prefix(from_prefix, spec)
 
     work_ctx = tempfile.TemporaryDirectory(prefix='polypatch-llvm-pack-')
     try:
         work_root = Path(work_ctx.name).resolve()
         stage = work_root / asset_name
-        stage.mkdir(parents=True, exist_ok=True)
 
-        for component in (
-            'llvm-headers',
-            'clang-headers',
-            'clang-resource-headers',
-            'cmake-exports',
-            'clang-cmake-exports',
-        ):
-            subprocess.run(
-                ['cmake', '--install', str(build_dir), '--prefix', str(stage), '--component', component],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )
+        if build_dir is not None:
+            stage.mkdir(parents=True, exist_ok=True)
+            for component in (
+                'llvm-headers',
+                'clang-headers',
+                'core-resource-headers',
+                'arm-common-resource-headers',
+                'arm-resource-headers',
+                'aarch64-resource-headers',
+                'cmake-exports',
+                'clang-cmake-exports',
+            ):
+                subprocess.run(
+                    ['cmake', '--install', str(build_dir), '--prefix', str(stage), '--component', component],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
 
-        stage_lib = stage / 'lib'
-        stage_bin = stage / 'bin'
-        stage_lib.mkdir(parents=True, exist_ok=True)
-        stage_bin.mkdir(parents=True, exist_ok=True)
+            stage_lib = stage / 'lib'
+            stage_bin = stage / 'bin'
+            stage_lib.mkdir(parents=True, exist_ok=True)
+            stage_bin.mkdir(parents=True, exist_ok=True)
 
-        for lib_name in spec['libraries']:
-            shutil.copy2(build_dir / 'lib' / lib_name, stage_lib / lib_name)
+            for lib_name in spec['libraries']:
+                shutil.copy2(build_dir / 'lib' / lib_name, stage_lib / lib_name)
 
-        for tool_name in spec['runtimeTools']:
-            _copy_tool_and_internal_symlinks(build_dir / 'bin', stage_bin, tool_name)
+            for tool_name in spec['runtimeTools']:
+                _copy_tool_and_internal_symlinks(build_dir / 'bin', stage_bin, tool_name)
 
-        bundled_libs = _bundle_and_relink_zstd(stage, cache)
-        _sanitize_and_audit_cmake(stage, build_dir, source_dir)
+            bundled_libs = _bundle_and_relink_zstd(stage, cache)
+            _sanitize_and_audit_cmake(stage, build_dir, source_dir)
+            _strip_binaries_and_archives(stage)
 
-        manifest = {
-            'schemaVersion': 1,
-            'layout': 'relocatable-install-prefix',
-            'packageVersion': spec['packageVersion'],
-            'sourceRepo': spec['upstreamRepo'],
-            'sourceRevision': spec['sourceRevision'],
-            'target': spec['target'],
-            'cmakeFlags': spec['requiredCMakeFlags'],
-            'bundledLibraries': bundled_libs,
-            'tools': spec['runtimeTools'],
-            'libraries': spec['libraries'],
-            'buildProvenance': _extract_provenance(stage),
-        }
-        manifest_path = stage / 'polypatch-llvm-manifest.json'
-        manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+            manifest = {
+                'schemaVersion': 1,
+                'layout': 'relocatable-install-prefix',
+                'packageVersion': spec['packageVersion'],
+                'sourceRepo': spec['upstreamRepo'],
+                'sourceRevision': spec['sourceRevision'],
+                'target': spec['target'],
+                'cmakeFlags': spec['requiredCMakeFlags'],
+                'bundledLibraries': bundled_libs,
+                'tools': spec['runtimeTools'],
+                'libraries': spec['libraries'],
+                'buildProvenance': _extract_provenance(stage),
+            }
+            manifest_path = stage / 'polypatch-llvm-manifest.json'
+            manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        else:
+            assert from_prefix is not None
+            shutil.copytree(from_prefix, stage, symlinks=True)
+            _strip_binaries_and_archives(stage)
+            manifest_path = stage / 'polypatch-llvm-manifest.json'
 
         _smoke_test_stage(stage, spec, work_root)
 
         archive_path = output_dir / f'{asset_name}.tar.xz'
-        temp_archive = output_dir / f'.{asset_name}.tar.xz.tmp'
-        env = {**os.environ, 'COPYFILE_DISABLE': '1'}
-        tar_proc = subprocess.Popen(
-            ['tar', '-cf', '-', '-C', str(work_root), asset_name],
-            stdout=subprocess.PIPE,
-            env=env,
-        )
-        assert tar_proc.stdout is not None
-        with temp_archive.open('wb') as out_stream:
-            xz_proc = subprocess.Popen(
-                ['xz', '-T0', '-6'],
-                stdin=tar_proc.stdout,
-                stdout=out_stream,
-                env=env,
-            )
-            tar_proc.stdout.close()
-            xz_rc = xz_proc.wait()
-            tar_rc = tar_proc.wait()
-        if tar_rc != 0 or xz_rc != 0:
-            temp_archive.unlink(missing_ok=True)
-            raise RuntimeError(f'Archive creation failed (tar={tar_rc}, xz={xz_rc})')
-        os.replace(temp_archive, archive_path)
+        _create_optimized_archive(work_root, asset_name, archive_path)
 
         sha256_hex = _sha256_file(archive_path)
         sha_path = output_dir / f'{asset_name}.tar.xz.sha256'
@@ -531,8 +670,9 @@ def package_llvm(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spec', type=Path, required=True)
-    parser.add_argument('--build-dir', type=Path, required=True)
+    parser.add_argument('--build-dir', type=Path)
     parser.add_argument('--source-dir', type=Path)
+    parser.add_argument('--from-prefix', type=Path)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--asset-name', default='polypatch-llvm-21.1.6-fb5f84d903a3-macos-arm64')
     parser.add_argument('--allow-missing-source', action='store_true')
@@ -543,6 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         spec_path=args.spec,
         build_dir=args.build_dir,
         source_dir=args.source_dir,
+        from_prefix=args.from_prefix,
         output_dir=args.output_dir,
         asset_name=args.asset_name,
         allow_missing_source=args.allow_missing_source,
